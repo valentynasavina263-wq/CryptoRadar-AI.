@@ -35,49 +35,70 @@ MENU = [
     ["Cardano (ADA)", "TRON (TRX)"],
     ["Avalanche (AVAX)", "Chainlink (LINK)"],
     ["Обзор рынка", "Помощь"]
-]
-
-
+    
 def analyze(symbol):
-    ticker = requests.get(
+    ticker_response = requests.get(
         "https://api.binance.com/api/v3/ticker/24hr",
         params={"symbol": symbol},
-        timeout=15
-    ).json()
+        timeout=20
+    )
+    ticker_response.raise_for_status()
+    ticker = ticker_response.json()
 
-    candles = requests.get(
+    if not isinstance(ticker, dict) or "lastPrice" not in ticker or "priceChangePercent" not in ticker:
+        raise ValueError(
+            f"Ошибка получения цены: {str(ticker)[:250]}"
+        )
+
+    candles_response = requests.get(
         "https://api.binance.com/api/v3/klines",
         params={
             "symbol": symbol,
             "interval": "1h",
             "limit": 50
         },
-        timeout=15
-    ).json()
+        timeout=20
+    )
+    candles_response.raise_for_status()
+    candles = candles_response.json()
+
+    if (
+        not isinstance(candles, list)
+        or len(candles) < 50
+        or any(
+            not isinstance(c, (list, tuple)) or len(c) < 5
+            for c in candles
+        )
+    ):
+        raise ValueError(
+            f"Ошибка получения свечей: {str(candles)[:250]}"
+        )
 
     closes = [float(c[4]) for c in candles]
     price = float(ticker["lastPrice"])
     change = float(ticker["priceChangePercent"])
 
     sma20 = sum(closes[-20:]) / 20
-    sma50 = sum(closes) / 50
+    sma50 = sum(closes[-50:]) / 50
 
     gains = [
-        max(closes[i] - closes[i-1], 0)
+        max(closes[i] - closes[i - 1], 0)
         for i in range(36, 50)
     ]
     losses = [
-        max(closes[i-1] - closes[i], 0)
+        max(closes[i - 1] - closes[i], 0)
         for i in range(36, 50)
     ]
 
     avg_gain = sum(gains) / 14
     avg_loss = sum(losses) / 14
 
-    rsi = (
-        100 if avg_loss == 0
-        else 100 - 100 / (1 + avg_gain / avg_loss)
-    )
+    if avg_gain == 0 and avg_loss == 0:
+        rsi = 50
+    elif avg_loss == 0:
+        rsi = 100
+    else:
+        rsi = 100 - 100 / (1 + avg_gain / avg_loss)
 
     score = 1 if price > sma20 else -1
     score += 1 if sma20 > sma50 else -1
@@ -100,7 +121,6 @@ def analyze(symbol):
         "Это техническая оценка, не гарантия "
         "и не статистически подтверждённая вероятность."
     )
-
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
