@@ -1,13 +1,12 @@
-
 import os
 import json
 import time
-import math
 import sqlite3
 import logging
 import asyncio
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
 
 import requests
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -16,15 +15,17 @@ from telegram.ext import (
     ContextTypes
 )
 
-# ================= CONFIG =================
-
 TOKEN = os.environ["BOT_TOKEN"]
 PORT = int(os.environ.get("PORT", "10000"))
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-DB = "cryptoradar.db"
+DB_PATH = os.environ.get("DB_PATH", "cryptoradar.db")
+UPDATE_INTERVAL = 15 * 60
 
-INTERVAL = 15 * 60
-HORIZON = 24 * 60 * 60
+HORIZONS = {
+    "1 час": 3600,
+    "4 часа": 4 * 3600,
+    "24 часа": 24 * 3600
+}
 
 COINS = {
     "Bitcoin (BTC)": ("BTCUSDT", "bitcoin"),
@@ -39,224 +40,217 @@ COINS = {
     "Toncoin (TON)": ("TONUSDT", "the-open-network"),
 }
 
+RSS_FEEDS = [
+    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ("Cointelegraph", "https://cointelegraph.com/rss"),
+    ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml"),
+    ("Reuters Business", "https://feeds.reuters.com/reuters/businessNews"),
+]
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s"
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
-log = logging.getLogger("CryptoRadar")
+log = logging.getLogger("CryptoRadarAI")
 
-session = requests.Session()
-session.headers.update({"User-Agent": "CryptoRadarAI/1.0"})
+HTTP = requests.Session()
+HTTP.headers.update({"User-Agent": "CryptoRadarAI/2.0"})
 
 
-# ================= DATABASE =================
+# ========================= DATABASE =========================
 
-def db():
-    return sqlite3.connect(DB, timeout=30)
+def connect_db():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
 
 
 def init_db():
-    with db() as con:
+    with connect_db() as con:
         con.execute("""
-        CREATE TABLE IF NOT EXISTS forecasts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            coin TEXT,
-            created REAL,
-            price REAL,
-            up REAL,
-            down REAL,
-            sideways REAL,
-            score REAL,
-            checked INTEGER DEFAULT 0,
-            actual REAL,
-            result TEXT
-        )
+            CREATE TABLE IF NOT EXISTS forecasts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                coin TEXT NOT NULL,
+                horizon TEXT NOT NULL,
+                created REAL NOT NULL,
+                target_time REAL NOT NULL,
+                price REAL NOT NULL,
+                probabilities TEXT NOT NULL,
+                score REAL NOT NULL,
+                features TEXT NOT NULL,
+                checked INTEGER DEFAULT 0,
+                actual_price REAL,
+                actual_change REAL,
+                actual_direction TEXT,
+                predicted_direction TEXT,
+                correct INTEGER
+            )
         """)
         con.execute("""
-        CREATE TABLE IF NOT EXISTS weights (
-            name TEXT PRIMARY KEY,
-            value REAL
-        )
+            CREATE TABLE IF NOT EXISTS weights (
+                feature TEXT PRIMARY KEY,
+                value REAL NOT NULL
+            )
         """)
         con.execute("""
-        CREATE TABLE IF NOT EXISTS snapshots (
-            coin TEXT PRIMARY KEY,
-            updated REAL,
-            data TEXT
-        )
+            CREATE TABLE IF NOT EXISTS snapshots (
+                coin TEXT PRIMARY KEY,
+                updated REAL NOT NULL,
+                data TEXT NOT NULL
+            )
         """)
-        defaults = {
-            "technical": 1.0,
-            "volume": 1.0,
-            "derivatives": 1.0,
-            "news": 1.0,
-            "macro": 1.0,
-            "whales": 1.0
-        }
-        for name, value in defaults.items():
+        for feature in (
+            "technical", "volume", "derivatives", "news", "sentiment"
+        ):
             con.execute(
-                "INSERT OR IGNORE INTO weights VALUES (?,?)",
-                (name, value)
+                "INSERT OR IGNORE INTO weights(feature,value) VALUES (?,1.0)",
+                (feature,)
             )
 
 
-def get_weights():
-    with db() as con:
-        return dict(con.execute("SELECT name,value FROM weights"))
+def read_weights():
+    with connect_db() as con:
+        rows = con.execute(
+            "SELECT feature,value FROM weights"
+        ).fetchall()
+    return {r["feature"]: float(r["value"]) for r in rows}
 
 
-def save_forecast(coin, price, probabilities, score):
-    with db() as con:
+def save_forecast(coin, horizon, price, probs, score, features):
+    now = time.time()
+    with connect_db() as con:
         con.execute("""
-        INSERT INTO forecasts
-        (coin,created,price,up,down,sideways,score)
-        VALUES (?,?,?,?,?,?,?)
+            INSERT INTO forecasts
+            (coin,horizon,created,target_time,price,probabilities,score,features)
+            VALUES (?,?,?,?,?,?,?,?)
         """, (
-            coin, time.time(), price,
-            probabilities["up"],
-            probabilities["down"],
-            probabilities["sideways"],
-            score
+            coin, horizon, now, now + HORIZONS[horizon], price,
+            json.dumps(probs), score, json.dumps(features)
         ))
 
 
-def check_forecasts():
-    now = time.time()
-    with db() as con:
-        rows = con.execute("""
-        SELECT id,coin,created,price,up,down,sideways
-        FROM forecasts
-        WHERE checked=0 AND created <= ?
-        """, (now - HORIZON,)).fetchall()
-
-    for row in rows:
-        fid, coin, created, old_price, up, down, sideways = row
-        try:
-            symbol = COINS[coin][0]
-            current = get_price(symbol)
-            if not current or not old_price:
-                continue
-
-            change = (current - old_price) / old_price * 100
-
-            # Directional verification with a neutral band.
-            if change > 0.5:
-                actual = "up"
-            elif change < -0.5:
-                actual = "down"
-            else:
-                actual = "sideways"
-
-            predicted = max(
-                [("up", up), ("down", down), ("sideways", sideways)],
-                key=lambda x: x[1]
-            )[0]
-
-            result = "correct" if predicted == actual else "wrong"
-
-            with db() as con:
-                con.execute("""
-                UPDATE forecasts
-                SET checked=1,actual=?,result=?
-                WHERE id=?
-                """, (current, result, fid))
-
-        except Exception as e:
-            log.warning("Forecast check failed: %s", e)
-
-
-# ================= MARKET DATA =================
+# ========================= DATA SOURCES =========================
 
 def get_json(url, params=None):
     try:
-        r = session.get(url, params=params, timeout=12)
-        r.raise_for_status()
-        return r.json()
-    except Exception as e:
-        log.warning("Data source unavailable %s: %s", url, e)
+        response = HTTP.get(url, params=params, timeout=12)
+        response.raise_for_status()
+        return response.json()
+    except Exception as exc:
+        log.warning("Source unavailable %s: %s", url, exc)
         return None
 
 
-def get_price(symbol):
+def binance_price(symbol):
     data = get_json(
         "https://api.binance.com/api/v3/ticker/price",
         {"symbol": symbol}
     )
-    return float(data["price"]) if data else None
-
-
-def get_klines(symbol):
-    data = get_json(
-        "https://api.binance.com/api/v3/klines",
-        {"symbol": symbol, "interval": "1h", "limit": 50}
-    )
-    if not data:
+    try:
+        return float(data["price"]) if data else None
+    except (KeyError, TypeError, ValueError):
         return None
 
-    return [
-        {
-            "open": float(x[1]),
-            "high": float(x[2]),
-            "low": float(x[3]),
-            "close": float(x[4]),
-            "volume": float(x[5])
-        }
-        for x in data
-    ]
+
+def candles(symbol, interval="1h", limit=100):
+    data = get_json(
+        "https://api.binance.com/api/v3/klines",
+        {"symbol": symbol, "interval": interval, "limit": limit}
+    )
+    if not isinstance(data, list):
+        return []
+
+    result = []
+    for row in data:
+        try:
+            result.append({
+                "open": float(row[1]),
+                "high": float(row[2]),
+                "low": float(row[3]),
+                "close": float(row[4]),
+                "volume": float(row[5])
+            })
+        except (TypeError, ValueError, IndexError):
+            continue
+    return result
 
 
-def get_binance_futures(symbol):
+def futures_data(symbol):
     oi = get_json(
         "https://fapi.binance.com/fapi/v1/openInterest",
         {"symbol": symbol}
     )
-    funding = get_json(
+    premium = get_json(
         "https://fapi.binance.com/fapi/v1/premiumIndex",
         {"symbol": symbol}
     )
     ratio = get_json(
         "https://fapi.binance.com/futures/data/globalLongShortAccountRatio",
-        {"symbol": symbol, "period": "1h", "limit": 1}
+        {"symbol": symbol, "period": "1h", "limit": 2}
     )
-    liquidations = get_json(
-        "https://fapi.binance.com/fapi/v1/allForceOrders",
-        {"symbol": symbol, "limit": 100}
+    taker = get_json(
+        "https://fapi.binance.com/futures/data/takerlongshortRatio",
+        {"symbol": symbol, "period": "1h", "limit": 2}
     )
 
+    try:
+        funding = float(premium["lastFundingRate"]) if premium else None
+    except (KeyError, TypeError, ValueError):
+        funding = None
+
+    try:
+        open_interest = float(oi["openInterest"]) if oi else None
+    except (KeyError, TypeError, ValueError):
+        open_interest = None
+
+    try:
+        long_short = float(ratio[-1]["longShortRatio"]) if ratio else None
+    except (KeyError, TypeError, ValueError, IndexError):
+        long_short = None
+
+    try:
+        taker_ratio = float(taker[-1]["buySellRatio"]) if taker else None
+    except (KeyError, TypeError, ValueError, IndexError):
+        taker_ratio = None
+
     return {
-        "open_interest": float(oi["openInterest"]) if oi else None,
-        "funding": float(funding["lastFundingRate"]) if funding else None,
-        "long_short": float(ratio[0]["longShortRatio"]) if ratio else None,
-        "liquidations": len(liquidations) if isinstance(liquidations, list) else None
+        "funding": funding,
+        "open_interest": open_interest,
+        "long_short": long_short,
+        "taker_ratio": taker_ratio
     }
 
 
-def get_bybit(symbol):
-    clean = symbol.replace("USDT", "")
+def bybit_data(symbol):
     ticker = get_json(
         "https://api.bybit.com/v5/market/tickers",
         {"category": "linear", "symbol": symbol}
     )
     oi = get_json(
         "https://api.bybit.com/v5/market/open-interest",
-        {"category": "linear", "symbol": symbol, "intervalTime": "1h", "limit": 2}
+        {
+            "category": "linear",
+            "symbol": symbol,
+            "intervalTime": "1h",
+            "limit": 2
+        }
     )
-    if not ticker:
-        return {}
 
     try:
         item = ticker["result"]["list"][0]
-        oi_list = oi["result"]["list"] if oi else []
+        oi_rows = oi["result"]["list"] if oi else []
         return {
             "price": float(item["lastPrice"]),
             "funding": float(item["fundingRate"]),
-            "open_interest": float(oi_list[0]["openInterest"]) if oi_list else None
+            "open_interest": (
+                float(oi_rows[0]["openInterest"]) if oi_rows else None
+            )
         }
-    except Exception:
+    except (KeyError, TypeError, ValueError, IndexError):
         return {}
 
 
-def get_coingecko(coin_id):
+def coingecko_data(coin_id):
     data = get_json(
         "https://api.coingecko.com/api/v3/coins/markets",
         {
@@ -265,387 +259,724 @@ def get_coingecko(coin_id):
             "price_change_percentage": "24h"
         }
     )
-    if not data:
-        return {}
     try:
-        x = data[0]
+        item = data[0]
         return {
-            "price": x.get("current_price"),
-            "change24": x.get("price_change_percentage_24h"),
-            "market_cap": x.get("market_cap"),
-            "volume24": x.get("total_volume")
+            "price": item.get("current_price"),
+            "change24": item.get("price_change_percentage_24h"),
+            "market_cap": item.get("market_cap"),
+            "volume24": item.get("total_volume")
         }
-    except Exception:
+    except (TypeError, KeyError, IndexError):
         return {}
 
 
-# ================= NEWS =================
+def fear_greed():
+    data = get_json(
+        "https://api.alternative.me/fng/",
+        {"limit": 1}
+    )
+    try:
+        item = data["data"][0]
+        return {
+            "value": int(item["value"]),
+            "label": item["value_classification"]
+        }
+    except (TypeError, KeyError, IndexError, ValueError):
+        return {}
 
-RSS_FEEDS = [
-    "https://feeds.reuters.com/reuters/businessNews",
-    "https://www.coindesk.com/arc/outboundfeeds/rss/",
-    "https://cointelegraph.com/rss",
-    "https://feeds.bbci.co.uk/news/business/rss.xml"
-]
+
+# ========================= NEWS =========================
+
+POSITIVE_WORDS = (
+    "approval", "approved", "adoption", "inflow", "bullish",
+    "growth", "record high", "surge", "partnership",
+    "одобр", "принят", "рост", "приток", "позитив"
+)
+
+NEGATIVE_WORDS = (
+    "hack", "ban", "lawsuit", "outflow", "crash",
+    "bearish", "sell-off", "decline", "inflation",
+    "war", "exploit", "взлом", "запрет", "паден",
+    "отток", "войн", "санкц", "иск"
+)
 
 
-def get_news():
-    news = []
+def collect_news():
+    items = []
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
 
-    for url in RSS_FEEDS:
+    for source, url in RSS_FEEDS:
         try:
-            r = session.get(url, timeout=10)
-            r.raise_for_status()
-            root = ET.fromstring(r.content)
+            response = HTTP.get(url, timeout=10)
+            response.raise_for_status()
+            root = ET.fromstring(response.content)
 
             for item in root.findall(".//item"):
-                title = item.findtext("title", "")
-                link = item.findtext("link", "")
-                pub = item.findtext("pubDate", "")
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub = item.findtext("pubDate") or ""
 
                 if not title:
                     continue
 
-                # If a source has no usable publication date,
-                # do not pretend the item is from the last 24 hours.
                 try:
-                    from email.utils import parsedate_to_datetime
-                    dt = parsedate_to_datetime(pub)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    if dt < cutoff:
+                    published = parsedate_to_datetime(pub)
+                    if published.tzinfo is None:
+                        published = published.replace(
+                            tzinfo=timezone.utc
+                        )
+                    if published < cutoff:
                         continue
                 except Exception:
                     continue
 
-                news.append({
+                items.append({
                     "title": title,
                     "link": link,
-                    "source": url.split("/")[2]
+                    "source": source
                 })
 
-        except Exception as e:
-            log.warning("News unavailable: %s", e)
+        except Exception as exc:
+            log.warning("RSS unavailable (%s): %s", source, exc)
 
-    return news[:60]
+    unique = {}
+    for item in items:
+        unique[item["title"].lower()] = item
+
+    return list(unique.values())[:80]
 
 
-def analyze_news(news):
-    positive = [
-        "approval", "adoption", "inflow", "bullish", "growth",
-        "approved", "record high", "buy", "surge", "positive",
-        "одобр", "рост", "покуп", "приток", "позитив"
-    ]
-    negative = [
-        "hack", "ban", "lawsuit", "outflow", "crash", "bearish",
-        "sell", "decline", "inflation", "war", "negative",
-        "взлом", "запрет", "паден", "продаж", "войн", "санкц"
-    ]
+def score_news(news, coin_name):
+    coin_terms = {
+        "Bitcoin (BTC)": ("bitcoin", "btc"),
+        "Ethereum (ETH)": ("ethereum", "ether", "eth"),
+        "BNB": ("bnb", "binance"),
+        "Solana (SOL)": ("solana", "sol"),
+        "XRP": ("xrp", "ripple"),
+        "Dogecoin (DOGE)": ("dogecoin", "doge"),
+        "Cardano (ADA)": ("cardano", "ada"),
+        "TRON (TRX)": ("tron", "trx"),
+        "Avalanche (AVAX)": ("avalanche", "avax"),
+        "Toncoin (TON)": ("toncoin", "ton network", "ton")
+    }
 
+    terms = coin_terms.get(coin_name, ())
+    relevant = []
     score = 0
+
     for item in news:
         title = item["title"].lower()
-        score += sum(1 for word in positive if word in title)
-        score -= sum(1 for word in negative if word in title)
 
-    return max(-3, min(3, score)), news[:8]
-
-
-# ================= TECHNICAL ANALYSIS =================
-
-def technical_analysis(candles):
-    if not candles or len(candles) < 25:
-        return {"score": 0, "rsi": None, "sma20": None, "sma50": None}
-
-    closes = [x["close"] for x in candles]
-    volumes = [x["volume"] for x in candles]
-
-    changes = [
-        closes[i] - closes[i - 1]
-        for i in range(1, len(closes))
-    ]
-
-    gains = [max(x, 0) for x in changes[-14:]]
-    losses = [abs(min(x, 0)) for x in changes[-14:]]
-
-    avg_gain = sum(gains) / 14
-    avg_loss = sum(losses) / 14
-
-    if avg_loss == 0:
-        rsi = 100
-    else:
-        rs = avg_gain / avg_loss
-        rsi = 100 - (100 / (1 + rs))
-
-    sma20 = sum(closes[-20:]) / 20
-    sma50 = sum(closes) / len(closes)
-    volume_avg = sum(volumes[-20:]) / 20
-
-    score = 0
-
-    if closes[-1] > sma20:
-        score += 1
-    else:
-        score -= 1
-
-    if sma20 > sma50:
-        score += 1
-    else:
-        score -= 1
-
-    if rsi < 35:
-        score += 1
-    elif rsi > 70:
-        score -= 1
-
-    if volumes[-1] > volume_avg * 1.3:
-        score += 1 if closes[-1] > closes[-2] else -1
-
-    return {
-        "score": score,
-        "rsi": round(rsi, 2),
-        "sma20": sma20,
-        "sma50": sma50
-    }
-
-
-# ================= ANALYTICAL MODEL =================
-
-def clamp(value, low, high):
-    return max(low, min(high, value))
-
-
-def calculate_forecast(technical, futures, bybit, news_score):
-    weights = get_weights()
-
-    components = {
-        "technical": clamp(technical["score"] / 4, -1, 1),
-        "volume": 0,
-        "derivatives": 0,
-        "news": news_score / 3,
-        "macro": 0,
-        "whales": 0
-    }
-
-    funding = futures.get("funding")
-    ratio = futures.get("long_short")
-
-    if funding is not None:
-        components["derivatives"] -= clamp(funding * 1000, -1, 1)
-
-    if ratio is not None:
-        components["derivatives"] += clamp((ratio - 1) * 1.5, -1, 1)
-
-    if bybit.get("funding") is not None:
-        components["derivatives"] -= clamp(
-            bybit["funding"] * 1000, -1, 1
+        is_relevant = (
+            any(term in title for term in terms)
+            or any(word in title for word in (
+                "crypto", "cryptocurrency", "bitcoin",
+                "federal reserve", "fed rate", "inflation"
+            ))
         )
 
-    total_weight = sum(weights.values())
-    score = sum(
-        components[k] * weights.get(k, 1)
-        for k in components
-    ) / max(total_weight, 0.001)
+        if not is_relevant:
+            continue
 
-    score = clamp(score, -1, 1)
+        positive = sum(1 for word in POSITIVE_WORDS if word in title)
+        negative = sum(1 for word in NEGATIVE_WORDS if word in title)
 
-    # Convert model score into three probabilities.
-    up = 0.333 + score * 0.40
-    down = 0.333 - score * 0.40
-    sideways = 1 - up - down
+        score += positive - negative
+        relevant.append(item)
 
-    values = [max(0.01, up), max(0.01, down), max(0.01, sideways)]
-    total = sum(values)
-
-    probabilities = {
-        "up": round(values[0] / total * 100),
-        "down": round(values[1] / total * 100),
-        "sideways": round(values[2] / total * 100)
-    }
-
-    difference = 100 - sum(probabilities.values())
-    probabilities["sideways"] += difference
-
-    return probabilities, round(score, 3), components
+    normalized = max(-1.0, min(1.0, score / 5.0))
+    return normalized, relevant[:6]
 
 
-# ================= SELF ANALYSIS =================
+# ========================= TECHNICAL ANALYSIS =========================
 
-def self_analysis():
-    now = time.time()
-    with db() as con:
-        rows = con.execute("""
-        SELECT coin,result,up,down,sideways
-        FROM forecasts
-        WHERE checked=1 AND created >= ?
-        """, (now - 86400,)).fetchall()
+def sma(values, period):
+    return (
+        sum(values[-period:]) / period
+        if len(values) >= period else None
+    )
 
-    if not rows:
+
+def rsi(values, period=14):
+    if len(values) <= period:
+        return None
+
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
+    ]
+
+    gains = [max(x, 0) for x in changes[-period:]]
+    losses = [abs(min(x, 0)) for x in changes[-period:]]
+
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+
+    if avg_loss == 0:
+        return 100.0
+
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def technical_features(hourly, four_hour):
+    closes = [x["close"] for x in hourly]
+    volumes = [x["volume"] for x in hourly]
+
+    if len(closes) < 25:
         return {
-            "count": 0,
-            "accuracy": None,
-            "message": "Пока недостаточно завершённых прогнозов."
+            "score": 0.0,
+            "rsi": None,
+            "trend4h": 0.0,
+            "volume_signal": 0.0
         }
 
-    correct = sum(1 for x in rows if x[1] == "correct")
-    accuracy = correct / len(rows) * 100
+    current = closes[-1]
+    ma20 = sma(closes, 20)
+    ma50 = sma(closes, 50)
+    current_rsi = rsi(closes)
+
+    score = 0.0
+
+    if ma20 and current > ma20:
+        score += 0.35
+    elif ma20:
+        score -= 0.35
+
+    if ma50 and ma20 and ma20 > ma50:
+        score += 0.35
+    elif ma50 and ma20:
+        score -= 0.35
+
+    if current_rsi is not None:
+        if current_rsi < 30:
+            score += 0.15
+        elif current_rsi > 70:
+            score -= 0.15
+        elif current_rsi > 55:
+            score += 0.10
+        elif current_rsi < 45:
+            score -= 0.10
+
+    trend4h = 0.0
+    four_closes = [x["close"] for x in four_hour]
+
+    if len(four_closes) >= 10:
+        change4 = (
+            four_closes[-1] / four_closes[-4] - 1
+            if four_closes[-4] else 0
+        )
+        trend4h = max(-1.0, min(1.0, change4 * 18))
+
+    volume_signal = 0.0
+
+    if len(volumes) >= 21:
+        avg_vol = sum(volumes[-21:-1]) / 20
+        if avg_vol > 0 and volumes[-1] > avg_vol * 1.25:
+            move = (
+                closes[-1] / closes[-2] - 1
+                if closes[-2] else 0
+            )
+            volume_signal = max(-1.0, min(1.0, move * 30))
+
+    return {
+        "score": max(-1.0, min(1.0, score)),
+        "rsi": round(current_rsi, 1) if current_rsi is not None else None,
+        "sma20": ma20,
+        "sma50": ma50,
+        "trend4h": trend4h,
+        "volume_signal": volume_signal
+    }
+
+
+# ========================= SIGNAL COMBINATION =========================
+
+def build_features(technical, futures, bybit, news_score, market, fg):
+    deriv = 0.0
+
+    funding_values = [
+        x for x in (
+            futures.get("funding"),
+            bybit.get("funding")
+        ) if x is not None
+    ]
+
+    if funding_values:
+        avg_funding = sum(funding_values) / len(funding_values)
+        deriv -= max(-1.0, min(1.0, avg_funding * 1200))
+
+    ls = futures.get("long_short")
+    if ls is not None:
+        deriv += max(-0.5, min(0.5, (ls - 1.0) * 0.8))
+
+    taker = futures.get("taker_ratio")
+    if taker is not None:
+        deriv += max(-0.5, min(0.5, (taker - 1.0) * 0.5))
+
+    deriv = max(-1.0, min(1.0, deriv))
+
+    sentiment = 0.0
+
+    if fg.get("value") is not None:
+        value = fg["value"]
+        sentiment = (50 - value) / 50 * 0.35
+
+    change = market.get("change24")
+    if change is not None:
+        sentiment += max(-0.35, min(0.35, float(change) / 20))
+
+    sentiment = max(-1.0, min(1.0, sentiment))
+
+    return {
+        "technical": technical["score"],
+        "volume": technical["volume_signal"],
+        "derivatives": deriv,
+        "news": news_score,
+        "sentiment": sentiment
+    }
+
+
+def forecast_probabilities(features, horizon):
+    weights = read_weights()
+
+    total_weight = sum(
+        max(0.2, min(2.0, weights.get(k, 1.0)))
+        for k in features
+    )
+
+    score = sum(
+        features[k] * max(
+            0.2, min(2.0, weights.get(k, 1.0))
+        )
+        for k in features
+    ) / max(total_weight, 0.001)
+
+    horizon_factor = {
+        "1 час": 0.75,
+        "4 часа": 0.90,
+        "24 часа": 1.0
+    }[horizon]
+
+    score = max(-1.0, min(1.0, score * horizon_factor))
+
+    # Эвристическая оценка, не откалиброванная статистическая вероятность.
+    directional = 0.34 + 0.28 * abs(score)
+    up = 0.5 + score * directional
+    down = 0.5 - score * directional
+
+    up_pct = max(5.0, min(85.0, up * 100))
+    down_pct = max(5.0, min(85.0, down * 100))
+    side_pct = max(5.0, 100.0 - up_pct - down_pct)
+
+    total = up_pct + down_pct + side_pct
+
+    probs = {
+        "up": round(up_pct / total * 100),
+        "down": round(down_pct / total * 100),
+        "sideways": round(side_pct / total * 100)
+    }
+
+    probs["sideways"] += 100 - sum(probs.values())
+    return probs, round(score, 3)
+
+
+# ========================= FORECAST HISTORY =========================
+
+def check_old_forecasts():
+    now = time.time()
+
+    with connect_db() as con:
+        rows = con.execute("""
+            SELECT * FROM forecasts
+            WHERE checked=0 AND target_time <= ?
+        """, (now,)).fetchall()
+
+    for row in rows:
+        symbol = COINS[row["coin"]][0]
+        price_now = binance_price(symbol)
+
+        if not price_now or not row["price"]:
+            continue
+
+        change = (price_now / row["price"] - 1) * 100
+
+        if change > 0.35:
+            actual = "up"
+        elif change < -0.35:
+            actual = "down"
+        else:
+            actual = "sideways"
+
+        probs = json.loads(row["probabilities"])
+        predicted = max(probs, key=probs.get)
+        correct = int(predicted == actual)
+
+        with connect_db() as con:
+            con.execute("""
+                UPDATE forecasts SET
+                checked=1,
+                actual_price=?,
+                actual_change=?,
+                actual_direction=?,
+                predicted_direction=?,
+                correct=?
+                WHERE id=?
+            """, (
+                price_now, change, actual,
+                predicted, correct, row["id"]
+            ))
+
+        update_weights(json.loads(row["features"]), actual)
+
+
+def update_weights(features, actual):
+    direction = (
+        1 if actual == "up"
+        else -1 if actual == "down"
+        else 0
+    )
+
+    if direction == 0:
+        return
+
+    with connect_db() as con:
+        for feature, value in features.items():
+            old = con.execute(
+                "SELECT value FROM weights WHERE feature=?",
+                (feature,)
+            ).fetchone()
+
+            weight = float(old["value"]) if old else 1.0
+            alignment = max(
+                -1.0, min(1.0, float(value) * direction)
+            )
+            new_weight = max(
+                0.5, min(1.5, weight + 0.015 * alignment)
+            )
+
+            con.execute(
+                "INSERT OR REPLACE INTO weights(feature,value) VALUES (?,?)",
+                (feature, new_weight)
+            )
+
+
+def performance_report(coin=None, horizon=None):
+    clauses = ["checked=1"]
+    args = []
+
+    if coin:
+        clauses.append("coin=?")
+        args.append(coin)
+
+    if horizon:
+        clauses.append("horizon=?")
+        args.append(horizon)
+
+    where = " AND ".join(clauses)
+
+    with connect_db() as con:
+        rows = con.execute(
+            f"SELECT correct,actual_change FROM forecasts WHERE {where}",
+            args
+        ).fetchall()
+
+    if not rows:
+        return None
+
+    correct = sum(int(r["correct"] or 0) for r in rows)
 
     return {
         "count": len(rows),
         "correct": correct,
         "wrong": len(rows) - correct,
-        "accuracy": round(accuracy, 1),
-        "message": "Точность рассчитывается по завершённым прогнозам."
+        "accuracy": round(correct / len(rows) * 100, 1)
     }
 
 
-def improve_weights():
-    # Conservative online adjustment. This does not claim that a
-    # small sample proves a real improvement.
-    now = time.time()
+# ========================= COMPLETE COIN ANALYSIS =========================
 
-    with db() as con:
-        rows = con.execute("""
-        SELECT result FROM forecasts
-        WHERE checked=1 AND created >= ?
-        """, (now - 7 * 86400,)).fetchall()
+def analyze_coin(coin_name, news_items=None, fg=None):
+    symbol, coin_id = COINS[coin_name]
 
-        if len(rows) < 30:
-            return
+    price = binance_price(symbol)
 
-        accuracy = sum(1 for r in rows if r[0] == "correct") / len(rows)
+    if price is None:
+        bybit_fallback = bybit_data(symbol)
+        price = bybit_fallback.get("price")
+    else:
+        bybit_fallback = bybit_data(symbol)
 
-        # Do not automatically change weights based on weak evidence.
-        # Weight tuning is enabled only after a larger validation sample.
-        if len(rows) >= 100 and accuracy < 0.45:
-            con.execute("""
-            UPDATE weights SET value =
-            CASE WHEN value > 0.5 THEN value * 0.95 ELSE value END
-            """)
+    if price is None:
+        return {
+            "error": "Не удалось получить цену ни с Binance, ни с Bybit."
+        }
 
+    hourly = candles(symbol, "1h", 100)
+    four_hour = candles(symbol, "4h", 60)
 
-# ================= ANALYSIS =================
+    if len(hourly) < 25:
+        return {
+            "error": "Недостаточно свечных данных Binance для анализа."
+        }
 
-def analyze_coin(name):
-    symbol, coin_id = COINS[name]
+    market = coingecko_data(coin_id)
+    futures = futures_data(symbol)
+    technical = technical_features(hourly, four_hour)
 
-    price = get_price(symbol)
-    candles = get_klines(symbol)
+    if news_items is None:
+        news_items = collect_news()
 
-    if not price or not candles:
-        return {"error": "Недостаточно актуальных данных Binance."}
+    if fg is None:
+        fg = fear_greed()
 
-    technical = technical_analysis(candles)
-    futures = get_binance_futures(symbol)
-    bybit = get_bybit(symbol)
-    market = get_coingecko(coin_id)
+    news_score, headlines = score_news(news_items, coin_name)
 
-    news = get_news()
-    news_score, headlines = analyze_news(news)
-
-    probabilities, score, components = calculate_forecast(
-        technical, futures, bybit, news_score
+    features = build_features(
+        technical, futures, bybit_fallback,
+        news_score, market, fg
     )
 
-    save_forecast(name, price, probabilities, score)
+    forecast_map = {}
 
-    result = {
-        "name": name,
+    for horizon in HORIZONS:
+        probs, score = forecast_probabilities(features, horizon)
+        forecast_map[horizon] = {
+            "probabilities": probs,
+            "score": score
+        }
+        save_forecast(
+            coin_name, horizon, price, probs, score, features
+        )
+
+    data = {
+        "name": coin_name,
         "price": price,
-        "change24": market.get("change24"),
         "market": market,
         "technical": technical,
         "futures": futures,
-        "bybit": bybit,
-        "news_score": news_score,
+        "bybit": bybit_fallback,
+        "fear_greed": fg,
+        "news_score": round(news_score, 2),
         "news": headlines,
-        "probabilities": probabilities,
-        "score": score,
-        "components": components,
-        "updated": datetime.now(timezone.utc).strftime("%H:%M UTC")
+        "features": features,
+        "forecasts": forecast_map,
+        "updated": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M UTC"
+        )
     }
 
-    with db() as con:
-        con.execute("""
-        INSERT OR REPLACE INTO snapshots VALUES (?,?,?)
-        """, (name, time.time(), json.dumps(result)))
+    with connect_db() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO snapshots(coin,updated,data) VALUES (?,?,?)",
+            (coin_name, time.time(), json.dumps(data, ensure_ascii=False))
+        )
 
-    return result
+    return data
 
 
-# ================= TELEGRAM UI =================
+# ========================= TELEGRAM INTERFACE =========================
 
-def main_keyboard():
+def keyboard():
     rows = []
     names = list(COINS.keys())
 
     for i in range(0, len(names), 2):
-        rows.append([
+        row = [
             InlineKeyboardButton(
                 names[i], callback_data=f"coin:{names[i]}"
             )
-        ] if i + 1 >= len(names) else [
-            InlineKeyboardButton(
-                names[i], callback_data=f"coin:{names[i]}"
-            ),
-            InlineKeyboardButton(
-                names[i + 1], callback_data=f"coin:{names[i + 1]}"
+        ]
+
+        if i + 1 < len(names):
+            row.append(
+                InlineKeyboardButton(
+                    names[i + 1], callback_data=f"coin:{names[i + 1]}"
+                )
             )
-        ])
+
+        rows.append(row)
 
     rows.append([
-        InlineKeyboardButton("🧠 Самоанализ ИИ", callback_data="self")
-    ])
-    rows.append([
-        InlineKeyboardButton("📊 Общий обзор", callback_data="overview")
+        InlineKeyboardButton("🧠 Самоанализ", callback_data="self"),
+        InlineKeyboardButton("🌍 Общий обзор", callback_data="overview")
     ])
 
     return InlineKeyboardMarkup(rows)
 
 
-def format_coin(data):
+def fmt(value, digits=4):
+    if value is None:
+        return "нет данных"
+
+    try:
+        return f"{float(value):,.{digits}f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def format_report(data):
     if data.get("error"):
         return "⚠️ " + data["error"]
 
-    p = data["probabilities"]
+    m = data["market"]
     t = data["technical"]
     f = data["futures"]
-    market = data["market"]
+    fg = data["fear_greed"]
 
-    news_text = "\n".join(
-        "• " + x["title"][:180] for x in data["news"][:5]
-    ) or "Свежие новости не получены."
+    lines = [
+        f"📊 {data['name']}",
+        f"💰 Цена: ${data['price']:,.6f}",
+        f"Изменение CoinGecko за 24ч: {fmt(m.get('change24'), 2)}%",
+        "",
+        "🧠 ПРОГНОЗ МОДЕЛИ"
+    ]
 
-    return (
-        f"📊 {data['name']}\n\n"
-        f"💰 Цена: ${data['price']:,.4f}\n"
-        f"📈 Изменение за 24 часа: "
-        f"{market.get('change24') if market.get('change24') is not None else 'Нет данных'}%\n"
-        f"📉 RSI: {t['rsi']}\n\n"
-        f"🧠 ПРОГНОЗ НА 24 ЧАСА\n"
-        f"🟢 Рост: {p['up']}%\n"
-        f"🔴 Падение: {p['down']}%\n"
-        f"🟡 Боковое движение: {p['sideways']}%\n\n"
-        f"Технический балл: {t['score']}/4\n"
-        f"Funding Rate: {f.get('funding')}\n"
-        f"Open Interest: {f.get('open_interest')}\n"
-        f"Long/Short: {f.get('long_short')}\n"
-        f"Ликвидации (доступная выборка): {f.get('liquidations')}\n"
-        f"Bybit: {'получены данные' if data['bybit'] else 'недоступно'}\n\n"
-        f"📰 НОВОСТИ ЗА 24 ЧАСА\n{news_text}\n\n"
-        f"🕒 Обновлено: {data['updated']}\n\n"
-        f"⚠️ Это модельная оценка, не гарантия движения цены. "
-        f"Недоступные источники не учитываются."
-    )
+    for horizon, result in data["forecasts"].items():
+        p = result["probabilities"]
+        lines.append(
+            f"{horizon}: 🟢 рост {p['up']}% | "
+            f"🔴 падение {p['down']}% | "
+            f"🟡 боковик {p['sideways']}%"
+        )
 
+    lines.extend([
+        "",
+        "📈 РЫНОЧНЫЕ ПОКАЗАТЕЛИ",
+        f"RSI (1ч): {t.get('rsi') if t.get('rsi') is not None else 'нет данных'}",
+        f"Технический сигнал: {t['score']:+.2f}",
+        f"Funding Binance: {fmt(f.get('funding'), 6)}",
+        f"Open Interest Binance: {fmt(f.get('open_interest'), 2)}",
+        f"Long/Short: {fmt(f.get('long_short'), 3)}",
+        f"Taker buy/sell: {fmt(f.get('taker_ratio'), 3)}",
+        f"Bybit: {'данные получены' if data['bybit'] else 'недоступно'}",
+        f"Fear & Greed: {fg.get('value', 'нет данных')} "
+        f"({fg.get('label', 'нет данных')})",
+        "",
+        "📰 ПУБЛИЧНЫЕ НОВОСТИ ЗА 24 ЧАСА"
+    ])
+
+    if data["news"]:
+        for item in data["news"][:5]:
+            lines.append(
+                f"• [{item['source']}] {item['title'][:150]}"
+            )
+    else:
+        lines.append("Подходящие свежие заголовки не получены.")
+
+    lines.extend([
+        "",
+        "🔎 СОБСТВЕННАЯ ОЦЕНКА ФАКТОРОВ",
+        f"Техника: {data['features']['technical']:+.2f}",
+        f"Деривативы: {data['features']['derivatives']:+.2f}",
+        f"Объём: {data['features']['volume']:+.2f}",
+        f"Новости: {data['features']['news']:+.2f}",
+        f"Настроение рынка: {data['features']['sentiment']:+.2f}",
+        "",
+        "⚠️ Проценты — эвристическая оценка модели, "
+        "а не проверенная статистическая вероятность.",
+        "Прогнозы аналитиков, данные о китах и макроэкономические "
+        "релизы в этой версии не считаются подтверждёнными источниками.",
+        f"Обновлено: {data['updated']}"
+    ])
+
+    return "\n".join(lines)
+
+
+def overview_text():
+    with connect_db() as con:
+        rows = con.execute(
+            "SELECT coin,updated,data FROM snapshots ORDER BY coin"
+        ).fetchall()
+
+    if not rows:
+        return "Пока нет сохранённых обзоров. Запусти анализ любой монеты."
+
+    lines = ["🌍 ОБЩИЙ ОБЗОР CRYPTORADAR AI", ""]
+
+    for row in rows:
+        try:
+            data = json.loads(row["data"])
+            p = data["forecasts"]["24 часа"]["probabilities"]
+            direction = max(p, key=p.get)
+            label = {
+                "up": "рост",
+                "down": "падение",
+                "sideways": "боковик"
+            }[direction]
+
+            lines.append(
+                f"{row['coin']}: {label} — {p[direction]}% | "
+                f"${data['price']:,.6f}"
+            )
+        except Exception:
+            continue
+
+    lines.append("")
+    lines.append("Показатели берутся из последнего сохранённого анализа.")
+
+    return "\n".join(lines)
+
+
+def self_report():
+    lines = ["🧠 САМОАНАЛИЗ CRYPTORADAR AI", ""]
+    any_data = False
+
+    for horizon in HORIZONS:
+        stats = performance_report(horizon=horizon)
+
+        if stats:
+            any_data = True
+            lines.append(
+                f"{horizon}: проверено {stats['count']}, "
+                f"верно {stats['correct']}, ошибок {stats['wrong']}, "
+                f"точность {stats['accuracy']}%"
+            )
+        else:
+            lines.append(
+                f"{horizon}: пока нет завершённых прогнозов."
+            )
+
+    weights = read_weights()
+
+    lines.extend([
+        "",
+        "Текущие адаптивные веса сигналов:",
+        " | ".join(f"{k}: {v:.2f}" for k, v in weights.items()),
+        "",
+        "Модель сохраняет прогнозы, сверяет их с фактической ценой "
+        "и корректирует веса сигналов.",
+        "Это простая адаптивная система, не нейросеть."
+    ])
+
+    if not any_data:
+        lines.insert(
+            2,
+            "Первый прогноз будет проверен после прохождения горизонта."
+        )
+
+    return "\n".join(lines)
+
+
+# ========================= TELEGRAM COMMANDS =========================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🤖 CryptoRadar AI\n\n"
-        "Выбери криптовалюту для анализа.\n"
-        "Система обновляет данные каждые 15 минут.",
-        reply_markup=main_keyboard()
+        "🤖 CryptoRadar AI запущен.\n\n"
+        "Выбери монету для анализа.\n"
+        "Бот собирает рыночные данные, деривативы, новости "
+        "и настроение рынка.\n"
+        "Фоновое обновление — каждые 15 минут.",
+        reply_markup=keyboard()
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Команды:\n"
+        "/start — главное меню\n"
+        "/help — помощь\n\n"
+        "Выбери монету кнопкой для анализа."
     )
 
 
@@ -654,82 +985,89 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
 
     if query.data.startswith("coin:"):
-        name = query.data.split(":", 1)[1]
-        await query.edit_message_text("🔍 Собираю данные и анализирую рынок...")
-        data = await asyncio.to_thread(analyze_coin, name)
+        coin = query.data.split(":", 1)[1]
+
+        if coin not in COINS:
+            await query.edit_message_text(
+                "Неизвестная монета.",
+                reply_markup=keyboard()
+            )
+            return
+
         await query.edit_message_text(
-            format_coin(data),
-            reply_markup=main_keyboard()
+            "🔎 Собираю данные из доступных источников..."
         )
 
+        try:
+            data = await asyncio.to_thread(analyze_coin, coin)
+            report = format_report(data)
+
+            await query.edit_message_text(
+                report[:4000],
+                reply_markup=keyboard(),
+                disable_web_page_preview=True
+            )
+
+        except Exception:
+            log.exception("Coin analysis failed")
+            await query.edit_message_text(
+                "⚠️ Ошибка анализа. Подробности находятся в логах Render.",
+                reply_markup=keyboard()
+            )
+
     elif query.data == "self":
-        report = await asyncio.to_thread(self_analysis)
-
-        if report["count"] == 0:
-            message = (
-                "🧠 САМOАНАЛИЗ ИИ\n\n"
-                "Пока нет завершённых прогнозов за последние 24 часа.\n"
-                "Для первой проверки прогноз должен пройти полный "
-                "24-часовой период."
-            )
-        else:
-            message = (
-                "🧠 САМОАНАЛИЗ ИИ\n\n"
-                f"Проверено прогнозов: {report['count']}\n"
-                f"Успешных: {report['correct']}\n"
-                f"Ошибочных: {report['wrong']}\n"
-                f"Точность: {report['accuracy']}%\n\n"
-                f"{report['message']}"
-            )
-
         await query.edit_message_text(
-            message, reply_markup=main_keyboard()
+            await asyncio.to_thread(self_report),
+            reply_markup=keyboard()
         )
 
     elif query.data == "overview":
         await query.edit_message_text(
-            "📊 CryptoRadar AI\n\n"
-            "Все монеты анализируются фоновым циклом.\n"
-            "Выбери монету для подробного отчёта.",
-            reply_markup=main_keyboard()
+            await asyncio.to_thread(overview_text),
+            reply_markup=keyboard()
         )
 
 
-# ================= BACKGROUND ENGINE =================
+# ========================= BACKGROUND UPDATES =========================
 
-async def background_job(context):
-    log.info("Starting background analysis")
+async def background_job(context: ContextTypes.DEFAULT_TYPE):
+    log.info("Background cycle started")
 
-    await asyncio.to_thread(check_forecasts)
-    await asyncio.to_thread(improve_weights)
+    await asyncio.to_thread(check_old_forecasts)
 
-    for name in COINS:
+    news = await asyncio.to_thread(collect_news)
+    fg = await asyncio.to_thread(fear_greed)
+
+    for coin in COINS:
         try:
-            await asyncio.to_thread(analyze_coin, name)
+            await asyncio.to_thread(
+                analyze_coin, coin, news, fg
+            )
         except Exception:
-            log.exception("Analysis failed for %s", name)
+            log.exception(
+                "Background analysis failed for %s", coin
+            )
 
-    log.info("Background analysis completed")
+    log.info("Background cycle completed")
 
 
 async def post_init(application):
     init_db()
 
-    # Initial background analysis and then every 15 minutes.
     application.job_queue.run_repeating(
         background_job,
-        interval=INTERVAL,
-        first=5,
-        name="market_analysis"
+        interval=UPDATE_INTERVAL,
+        first=10,
+        name="crypto_radar_background"
     )
 
 
-# ================= START =================
+# ========================= START APPLICATION =========================
 
 def main():
     if not BASE_URL:
         raise RuntimeError(
-            "Не задан RENDER_EXTERNAL_URL в настройках Render."
+            "Не задана переменная RENDER_EXTERNAL_URL в настройках Render."
         )
 
     app = (
@@ -740,6 +1078,7 @@ def main():
     )
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(button_handler))
 
     app.run_webhook(
