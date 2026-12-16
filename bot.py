@@ -2,6 +2,7 @@
 import os
 import logging
 import requests
+
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -13,7 +14,7 @@ from telegram.ext import (
 
 TOKEN = os.environ["BOT_TOKEN"]
 PORT = int(os.environ.get("PORT", "10000"))
-RENDER_URL = os.environ["RENDER_EXTERNAL_URL"]
+RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 
 COINS = {
     "Bitcoin (BTC)": "BTCUSDT",
@@ -35,46 +36,86 @@ MENU = [
     ["Cardano (ADA)", "TRON (TRX)"],
     ["Avalanche (AVAX)", "Chainlink (LINK)"],
     ["Обзор рынка", "Помощь"]
-    
-def analyze(symbol):
-    ticker_response = requests.get(
-        "https://api.binance.com/api/v3/ticker/24hr",
-        params={"symbol": symbol},
-        timeout=20
-    )
-    ticker_response.raise_for_status()
-    ticker = ticker_response.json()
+]
 
-    if not isinstance(ticker, dict) or "lastPrice" not in ticker or "priceChangePercent" not in ticker:
+BINANCE_HOSTS = [
+    "https://api.binance.com",
+    "https://api1.binance.com",
+    "https://api2.binance.com",
+    "https://api3.binance.com"
+]
+
+
+def get_binance_data(endpoint, params):
+    last_error = None
+
+    for host in BINANCE_HOSTS:
+        try:
+            response = requests.get(
+                host + endpoint,
+                params=params,
+                timeout=15
+            )
+            response.raise_for_status()
+            data = response.json()
+
+            if isinstance(data, dict) and "code" in data:
+                raise ValueError(str(data)[:250])
+
+            return data
+
+        except Exception as error:
+            last_error = error
+            logging.warning(
+                "Ошибка Binance %s: %s",
+                host,
+                error
+            )
+
+    raise RuntimeError(
+        f"Не удалось получить данные Binance: {last_error}"
+    )
+
+
+def analyze(symbol):
+    ticker = get_binance_data(
+        "/api/v3/ticker/24hr",
+        {"symbol": symbol}
+    )
+
+    if (
+        not isinstance(ticker, dict)
+        or "lastPrice" not in ticker
+        or "priceChangePercent" not in ticker
+    ):
         raise ValueError(
-            f"Ошибка получения цены: {str(ticker)[:250]}"
+            f"Некорректные данные цены: {str(ticker)[:200]}"
         )
 
-    candles_response = requests.get(
-        "https://api.binance.com/api/v3/klines",
-        params={
+    candles = get_binance_data(
+        "/api/v3/klines",
+        {
             "symbol": symbol,
             "interval": "1h",
             "limit": 50
-        },
-        timeout=20
+        }
     )
-    candles_response.raise_for_status()
-    candles = candles_response.json()
 
     if (
         not isinstance(candles, list)
         or len(candles) < 50
         or any(
-            not isinstance(c, (list, tuple)) or len(c) < 5
-            for c in candles
+            not isinstance(candle, (list, tuple))
+            or len(candle) < 5
+            for candle in candles
         )
     ):
         raise ValueError(
-            f"Ошибка получения свечей: {str(candles)[:250]}"
+            f"Некорректные данные свечей: {str(candles)[:200]}"
         )
 
-    closes = [float(c[4]) for c in candles]
+    closes = [float(candle[4]) for candle in candles]
+
     price = float(ticker["lastPrice"])
     change = float(ticker["priceChangePercent"])
 
@@ -85,6 +126,7 @@ def analyze(symbol):
         max(closes[i] - closes[i - 1], 0)
         for i in range(36, 50)
     ]
+
     losses = [
         max(closes[i - 1] - closes[i], 0)
         for i in range(36, 50)
@@ -105,26 +147,29 @@ def analyze(symbol):
     score += 1 if change > 0 else -1
     score += -1 if rsi > 70 else 1 if rsi < 30 else 0
 
-    direction = (
-        "вероятнее рост" if score >= 2
-        else "вероятнее снижение" if score <= -2
-        else "неопределённое движение"
-    )
+    if score >= 2:
+        direction = "вероятнее рост"
+    elif score <= -2:
+        direction = "вероятнее снижение"
+    else:
+        direction = "неопределённое движение"
 
     return (
-        f"📊 {symbol}\n"
+        f"📊 {symbol}\n\n"
         f"Цена: ${price:,.6g}\n"
         f"Изменение за 24 часа: {change:+.2f}%\n"
         f"RSI: {rsi:.1f}\n\n"
         f"Прогноз-сигнал на 24 часа: {direction}\n"
         f"Технический балл: {score:+d} из 4\n\n"
-        "Это техническая оценка, не гарантия "
+        "Это техническая оценка, а не гарантия "
         "и не статистически подтверждённая вероятность."
     )
 
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Привет! Я CryptoRadar AI 🤖\nВыбери монету:",
+        "Привет! Я CryptoRadar AI 🤖\n\n"
+        "Выбери криптовалюту для анализа:",
         reply_markup=ReplyKeyboardMarkup(
             MENU,
             resize_keyboard=True
@@ -134,8 +179,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Выбери монету в меню. "
-        "Я покажу цену, RSI и технический сигнал."
+        "Выбери монету в меню.\n"
+        "Я покажу цену, изменение за 24 часа, RSI "
+        "и технический сигнал."
     )
 
 
@@ -146,37 +192,52 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await help_cmd(update, context)
 
     if choice == "Обзор рынка":
+        await update.message.reply_text(
+            "Собираю данные по рынку. Это может занять немного времени..."
+        )
+
         results = []
 
         for name, symbol in COINS.items():
             try:
                 result = analyze(symbol)
-                results.append(
-                    name + ": " + result.splitlines()[1]
-                )
+                price_line = result.splitlines()[2]
+                results.append(name + "\n" + price_line)
             except Exception:
-                logging.exception("Ошибка анализа %s", symbol)
-                results.append(name + ": данные недоступны")
+                logging.exception(
+                    "Ошибка анализа %s",
+                    symbol
+                )
+                results.append(name + "\nДанные недоступны")
 
         return await update.message.reply_text(
-            "\n".join(results)
+            "📊 Обзор рынка:\n\n" + "\n\n".join(results)
         )
 
     symbol = COINS.get(choice)
 
     if not symbol:
         return await update.message.reply_text(
-            "Выбери монету в меню."
+            "Пожалуйста, выбери монету в меню."
         )
 
-    await update.message.reply_text("Анализирую рынок…")
+    await update.message.reply_text(
+        "Анализирую рынок…"
+    )
 
     try:
-        await update.message.reply_text(analyze(symbol))
+        result = analyze(symbol)
+        await update.message.reply_text(result)
+
     except Exception:
-        logging.exception("Ошибка анализа")
+        logging.exception(
+            "Ошибка анализа %s",
+            symbol
+        )
+
         await update.message.reply_text(
-            "Не удалось получить данные. Попробуй позже."
+            "Не удалось получить данные с Binance.\n"
+            "Попробуй ещё раз немного позже."
         )
 
 
@@ -186,12 +247,21 @@ def main():
         format="%(asctime)s - %(levelname)s - %(message)s"
     )
 
+    if not RENDER_URL:
+        raise RuntimeError(
+            "Не найдена переменная RENDER_EXTERNAL_URL в Render"
+        )
+
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
+
     app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle)
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle
+        )
     )
 
     app.run_webhook(
@@ -204,4 +274,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
