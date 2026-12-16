@@ -1,2 +1,2 @@
-python-telegram-bot[job-queue]>=21.0,<22.0
+python-telegram-bot[webhooks,job-queue]>=21.0,<22.0
 requests>=2.31.0
